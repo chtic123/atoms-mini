@@ -1,0 +1,5 @@
+# Cloudflare Turnstile documented test secret; local development only.
+TURNSTILE_SECRET_KEY=1x0000000000000000000000000000000AA
+
+# Optional external OpenAI-compatible Provider. Put real keys in .dev.vars, never commit them.
+# AI_API_KEY=
