@@ -1,7 +1,10 @@
 import { Hono } from "hono";
+import { streamSSE } from "hono/streaming";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
-import { AppSpecSchema, GenerateRequestSchema } from "../shared/app-spec";
+import { AppSpecSchema, GenerateRequestSchema, keepsFieldTypes } from "../shared/app-spec";
+import { MAX_MODEL_TEXT, ModelResultSchema, type GenerationEvent } from "../shared/generation";
 import { parseModelOutput } from "./providers/parse";
+import { fallbackText } from "./providers/stream";
 import { selectProvider } from "./providers";
 import type { WorkerEnv } from "./providers/types";
 
@@ -9,9 +12,19 @@ type Variables = { requestId: string };
 type AppContext = { Bindings: WorkerEnv; Variables: Variables };
 
 class HttpError extends Error {
-  constructor(readonly status: number, readonly code: string, readonly publicMessage: string) {
+  constructor(readonly status: number, readonly code: string, readonly publicMessage: string, readonly detail?: string) {
     super(code);
   }
+}
+
+function publicError(error: unknown): HttpError {
+  if (error instanceof HttpError) return error;
+  const message = error instanceof Error ? error.message : "";
+  if (message === "AI_PROVIDER_UNSUPPORTED") return new HttpError(503, message, "当前模型服务配置不可用。");
+  if (["AI_API_KEY_MISSING", "AI_BINDING_MISSING", "AI_PROVIDER_CONFIG_MISSING", "AI_BASE_URL_INVALID"].includes(message)) {
+    return new HttpError(503, "AI_PROVIDER_NOT_CONFIGURED", "模型服务尚未配置完整，请联系项目维护者。");
+  }
+  return new HttpError(502, "AI_PROVIDER_ERROR", "生成服务暂时不可用，请稍后重试。");
 }
 
 function debugModelOutput(value: unknown): string {
@@ -43,6 +56,8 @@ app.get("/api/health", (c) => {
     provider,
     providerReady,
     turnstileConfigured: Boolean(c.env.TURNSTILE_SECRET_KEY),
+    rateLimitConfigured: Boolean(c.env.GENERATE_LIMITER),
+    streaming: true,
   });
 });
 
@@ -111,56 +126,129 @@ app.post("/api/generate", async (c) => {
 
     const provider = selectProvider(c.env);
     const timeoutMs = Math.min(90_000, Math.max(5000, Number(c.env.AI_TIMEOUT_MS) || 45_000));
-    const controller = new AbortController();
-    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-    let rawOutput: unknown;
-    try {
-      const timeout = new Promise<never>((_, reject) => {
-        timeoutHandle = setTimeout(() => {
-          controller.abort();
-          reject(new HttpError(504, "AI_TIMEOUT", "生成超时，请保留需求并重试。"));
-        }, timeoutMs);
-      });
-      rawOutput = await Promise.race([
-        provider.generateAppSpec({ prompt: parsed.data.prompt, signal: controller.signal }),
-        timeout,
-      ]);
-    } catch (error) {
-      if (error instanceof HttpError) throw error;
-      if (controller.signal.aborted) throw new HttpError(504, "AI_TIMEOUT", "生成超时，请保留需求并重试。");
-      throw new HttpError(502, "AI_PROVIDER_ERROR", "模型暂时无法完成生成，请稍后重试。");
-    } finally {
-      if (timeoutHandle) clearTimeout(timeoutHandle);
-    }
-
-    let output: unknown;
-    try {
-      output = parseModelOutput(rawOutput);
-    } catch (error) {
-      if (c.env.AI_DEBUG === "true") {
-        console.error("AI output parse failed", {
-          requestId,
-          parseError: error instanceof Error ? error.message : String(error),
-          rawOutput: debugModelOutput(rawOutput),
+    c.header("Cache-Control", "no-cache, no-transform");
+    c.header("X-Accel-Buffering", "no");
+    const response = streamSSE(c, async (stream) => {
+      const controller = new AbortController();
+      const disconnect = () => controller.abort();
+      stream.onAbort(disconnect);
+      c.req.raw.signal.addEventListener("abort", disconnect, { once: true });
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
+      let abortListener: (() => void) | undefined;
+      const send = async (event: GenerationEvent) => {
+        if (!stream.aborted) await stream.writeSSE({ event: event.type, data: JSON.stringify(event) });
+      };
+      const heartbeat = setInterval(() => {
+        if (!stream.aborted) void stream.write(": keep-alive\n\n").catch(disconnect);
+      }, 10_000);
+      try {
+        await send({ type: "started", requestId });
+        await send({ type: "progress", stage: "verified", message: "需求格式、人机验证和请求频率检查已通过。" });
+        await send({
+          type: "progress", stage: "generating",
+          message: parsed.data.mode === "modify" ? "正在根据已有应用结构和新需求生成更新，保留原有字段标识与类型。" : "正在根据你的需求生成应用说明、字段和视图。",
         });
+        const timeout = new Promise<never>((_, reject) => {
+          timeoutHandle = setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+            reject(new HttpError(504, "AI_TIMEOUT", "生成超时，请保留需求并重试。"));
+          }, timeoutMs);
+        });
+        const aborted = new Promise<never>((_, reject) => {
+          abortListener = () => reject(new DOMException("Aborted", "AbortError"));
+          controller.signal.addEventListener("abort", abortListener, { once: true });
+          if (controller.signal.aborted) abortListener();
+        });
+        const generate = async () => {
+          let text = "";
+          for await (const delta of provider.streamAppSpec({
+            prompt: parsed.data.prompt,
+            currentSpec: parsed.data.mode === "modify" ? parsed.data.currentSpec : undefined,
+            signal: controller.signal,
+          })) {
+            if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
+            text += delta;
+            if (text.length > MAX_MODEL_TEXT) throw new HttpError(502, "AI_INVALID_JSON", "模型输出过长，请缩短需求后重试。");
+            await send({ type: "delta", text: delta });
+          }
+          if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
+          await send({ type: "progress", stage: "validating", message: "模型正文已接收，正在校验字段、视图引用和最终应用结构。" });
+          const validate = (candidate: string) => {
+            let output: unknown;
+            try {
+              output = parseModelOutput(candidate);
+            } catch (error) {
+              if (c.env.AI_DEBUG === "true") {
+                console.error("AI output parse failed", { requestId, parseError: String(error), rawOutput: debugModelOutput(candidate) });
+              }
+              throw new HttpError(502, "AI_INVALID_JSON", "模型返回格式异常，请重试。", String(error).slice(0, 1200));
+            }
+            // Accept legacy direct AppSpec output as well as the public-summary envelope.
+            const direct = AppSpecSchema.safeParse(output);
+            const result = ModelResultSchema.safeParse(direct.success
+              ? { summary: `已${parsed.data.mode === "modify" ? "更新" : "生成"}“${direct.data.title}”，包含 ${direct.data.fields.length} 个字段。`, appSpec: direct.data }
+              : output);
+            if (!result.success) {
+              const detail = result.error.issues.slice(0, 12).map((issue) => `${issue.path.join(".")}: ${issue.message}`).join("\n");
+              throw new HttpError(502, "APP_SPEC_INVALID", "模型生成的应用结构不符合要求，请重试。", detail.slice(0, 2400));
+            }
+            if (parsed.data.mode === "modify" && !keepsFieldTypes(parsed.data.currentSpec, result.data.appSpec)) {
+              throw new HttpError(502, "APP_SPEC_INVALID", "更新改变了已有字段的类型，未应用修改。请保留字段类型后重试。");
+            }
+            return result.data;
+          };
+          try {
+            return validate(text);
+          } catch (error) {
+            if (!(error instanceof HttpError) || !["AI_INVALID_JSON", "APP_SPEC_INVALID"].includes(error.code)) throw error;
+            if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
+            await send({
+              type: "progress", stage: "retrying",
+              message: "模型输出未通过 JSON 或应用结构校验，正在按原始需求重新生成一次。",
+            });
+            const regenerated = await provider.regenerateAppSpec({
+              prompt: parsed.data.prompt,
+              currentSpec: parsed.data.mode === "modify" ? parsed.data.currentSpec : undefined,
+              signal: controller.signal,
+            });
+            if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
+            const retryText = fallbackText(regenerated);
+            if (retryText.length > MAX_MODEL_TEXT) {
+              throw new HttpError(502, "AI_INVALID_JSON", "重新生成的模型输出过长，未应用结果。请重试。");
+            }
+            await send({ type: "retry", text: retryText });
+            await send({ type: "progress", stage: "validating", message: "重新生成的正文已接收，正在校验 JSON 和最终应用结构。" });
+            try {
+              return validate(retryText);
+            } catch (finalError) {
+              if (finalError instanceof HttpError) {
+                throw new HttpError(finalError.status, finalError.code, "模型重新生成一次后仍未通过 JSON 或应用结构校验，未应用结果。请重试。");
+              }
+              throw finalError;
+            }
+          }
+        };
+        const result = await Promise.race([generate(), timeout, aborted]);
+        if (!controller.signal.aborted) await send({ type: "result", ...result });
+      } catch (error) {
+        if (stream.aborted || (controller.signal.aborted && !timedOut)) return;
+        const known = timedOut ? new HttpError(504, "AI_TIMEOUT", "生成超时，请保留需求并重试。") : publicError(error);
+        console.error("Generate stream failed", { requestId, code: known.code });
+        await send({ type: "error", code: known.code, message: known.publicMessage, status: known.status });
+      } finally {
+        clearInterval(heartbeat);
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+        controller.abort();
+        if (abortListener) controller.signal.removeEventListener("abort", abortListener);
+        c.req.raw.signal.removeEventListener("abort", disconnect);
       }
-      throw new HttpError(502, "AI_INVALID_JSON", "模型返回格式异常，请重试。");
-    }
-    const spec = AppSpecSchema.safeParse(output);
-    if (!spec.success) {
-      console.warn("AppSpec validation failed", { requestId, issueCount: spec.error.issues.length });
-      throw new HttpError(502, "APP_SPEC_INVALID", "模型生成的应用结构不符合要求，请重试。");
-    }
-    return c.json({ requestId, appSpec: spec.data });
+    });
+    response.headers.set("Cache-Control", "no-cache, no-transform");
+    return response;
   } catch (error) {
-    const message = error instanceof Error ? error.message : "";
-    const known = error instanceof HttpError
-      ? error
-      : message === "AI_PROVIDER_UNSUPPORTED"
-        ? new HttpError(503, "AI_PROVIDER_UNSUPPORTED", "当前模型服务配置不可用。")
-        : message === "AI_API_KEY_MISSING" || message === "AI_BINDING_MISSING" || message === "AI_PROVIDER_CONFIG_MISSING"
-          ? new HttpError(503, "AI_PROVIDER_NOT_CONFIGURED", "模型服务尚未配置完整，请联系项目维护者。")
-          : new HttpError(502, "AI_PROVIDER_ERROR", "生成服务暂时不可用，请稍后重试。");
+    const known = publicError(error);
     console.error("Generate request failed", { requestId, code: known.code });
     return c.json(
       { error: { code: known.code, message: known.publicMessage }, requestId },

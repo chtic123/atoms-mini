@@ -13,7 +13,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function extractText(value: unknown): string | null {
+export function extractModelText(value: unknown): string | null {
   if (typeof value === "string") return value;
   if (!isRecord(value)) return null;
   if (typeof value.response === "string") return value.response;
@@ -31,10 +31,11 @@ function extractText(value: unknown): string | null {
 export function parseModelOutput(value: unknown): unknown {
   if (isRecord(value)) {
     if ("schemaVersion" in value) return value;
+    if ("appSpec" in value) return value;
     // Workers AI JSON Mode returns structured JSON inside `response`.
     if (isRecord(value.response)) return value.response;
   }
-  const text = extractText(value);
+  const text = extractModelText(value);
   if (text === null) throw new Error("EMPTY_MODEL_OUTPUT");
   return parseJsonText(text);
 }

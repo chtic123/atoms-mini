@@ -1,5 +1,7 @@
 # Atoms Mini 技术方案
 
+实现更新（2026-12-02）：已接入 POST SSE、三栏工作台、原地迭代和 AI 历史持久化。下文保留初版设计背景，当前接口与存储协议以 [SSE 生成与迭代](./SSE-Generation.md) 为准。
+
 - 版本：MVP / Cloudflare 部署方案
 - 日期：2026-12-01
 - 关联需求：[Atoms Mini PRD](https://my.feishu.cn/wiki/Y4tawb8jci7r90kHfbEcM7mJnbh)

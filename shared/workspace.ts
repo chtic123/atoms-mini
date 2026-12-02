@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { AppSpecSchema } from "./app-spec";
+import { GenerationSchema, MAX_GENERATIONS } from "./generation";
 
 export const RecordSchema = z.object({
   id: z.string().min(1).max(80),
@@ -10,11 +11,12 @@ export const RecordSchema = z.object({
 
 export const ProjectSchema = z.object({
   id: z.string().min(1).max(80),
-  spec: AppSpecSchema,
+  spec: AppSpecSchema.nullable(),
   originalPrompt: z.string().max(1600),
   records: z.array(RecordSchema).max(5000),
   createdAt: z.string(),
   updatedAt: z.string(),
+  generations: z.array(GenerationSchema).max(MAX_GENERATIONS).default([]),
 }).strict();
 
 export const WorkspaceSchema = z.object({
@@ -48,7 +50,25 @@ export function loadWorkspace(): { workspace: Workspace; issue: string | null; r
     if (!result.success) {
       return { workspace: emptyWorkspace(), issue: "本地工作区数据版本不兼容。原始数据仍保留在浏览器中；导出备份后可创建新工作区。", rawValue };
     }
-    return { workspace: result.data, issue: null, rawValue: null };
+    const stamp = new Date().toISOString();
+    const workspace = {
+      ...result.data,
+      projects: result.data.projects.map((project) => ({
+        ...project,
+        generations: project.generations.map((generation) => generation.status === "running" ? {
+          ...generation,
+          status: "interrupted" as const,
+          finishedAt: stamp,
+          error: "页面已关闭或刷新，本次处理已中断。可以继续输入需求重试。",
+          steps: [...generation.steps.slice(0, 31), {
+            stage: "interrupted" as const,
+            message: "页面已关闭或刷新，保留已收到的处理记录。",
+            at: stamp,
+          }],
+        } : generation),
+      })),
+    };
+    return { workspace, issue: null, rawValue: null };
   } catch {
     return { workspace: emptyWorkspace(), issue: "浏览器未允许本地存储，数据无法持久保存。", rawValue: null };
   }

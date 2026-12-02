@@ -29,7 +29,7 @@ export default function TurnstileWidget({ onToken }: Props) {
         sitekey: SITE_KEY,
         action: "atoms_generate",
         theme: "light",
-        size: "normal",
+        size: "flexible",
         callback: (token) => {
           setStatus("ready");
           onToken(token);

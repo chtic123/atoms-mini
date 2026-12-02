@@ -1,5 +1,7 @@
 # Atoms Mini RFC RunBook
 
+实现更新（2026-12-02）：已接入 POST SSE、三栏工作台、原地迭代和 AI 历史持久化。下文保留初版实施方案，当前接口与存储协议以 [SSE 生成与迭代](./SSE-Generation.md) 为准。
+
 - 文档类型：RFC + 可执行实施 RunBook
 - 状态：Proposed，可按步骤实施
 - 版本：MVP

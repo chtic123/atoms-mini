@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -18,7 +18,8 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { AppSpecSchema, type AppField } from "../shared/app-spec";
+import { keepsFieldTypes, type AppField } from "../shared/app-spec";
+import { MAX_GENERATIONS, MAX_MODEL_TEXT, type Generation } from "../shared/generation";
 import {
   emptyWorkspace,
   loadWorkspace,
@@ -29,6 +30,8 @@ import {
   STORAGE_KEY,
 } from "../shared/workspace";
 import TurnstileWidget from "./TurnstileWidget";
+import AIActivityPanel from "./AIActivityPanel";
+import { generateStream, GenerationError } from "./generate-stream";
 
 const EXAMPLES = [
   "做一个任务清单，包含任务名称、截止日期、优先级和完成状态，支持按状态筛选",
@@ -51,16 +54,24 @@ const ERROR_TEXT: Record<string, string> = {
   AI_PROVIDER_ERROR: "生成服务暂时不可用，请稍后重试。",
 };
 
-type ApiFailure = { error?: { code?: string; message?: string } };
-
-class UserFacingError extends Error {}
-
 function now(): string {
   return new Date().toISOString();
 }
 
 function newId(): string {
-  return crypto.randomUUID();
+  if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
+
+  // randomUUID is unavailable on some non-secure LAN origins. Keep IDs usable there too.
+  const bytes = new Uint8Array(16);
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let index = 0; index < bytes.length; index += 1) bytes[index] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 function safeText(value: unknown): string {
@@ -91,10 +102,15 @@ function displayDate(value: string): string {
 
 function App() {
   const [initial] = useState(() => loadWorkspace());
-  const [workspace, setWorkspace] = useState<Workspace>(initial.workspace);
+  const [workspace, setWorkspace] = useState<Workspace>(() => ({
+    ...initial.workspace,
+    currentProjectId: initial.workspace.projects.find(
+      (project) => project.id === initial.workspace.currentProjectId,
+    )?.id ?? initial.workspace.projects[0]?.id ?? null,
+  }));
   const [storageIssue, setStorageIssue] = useState<string | null>(initial.issue);
   const [corruptRaw, setCorruptRaw] = useState<string | null>(initial.rawValue);
-  const [showGenerator, setShowGenerator] = useState(!initial.workspace.currentProjectId);
+  const [showGenerator, setShowGenerator] = useState(initial.workspace.projects.length === 0);
   const [prompt, setPrompt] = useState("");
   const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
   const [turnstileEpoch, setTurnstileEpoch] = useState(0);
@@ -107,12 +123,24 @@ function App() {
   const [formError, setFormError] = useState<string | null>(null);
   const [saveMessage, setSaveMessage] = useState("本地保存");
   const [savedAt, setSavedAt] = useState<string | null>(workspace.updatedAt);
+  const [iterationPrompt, setIterationPrompt] = useState("");
+  const [runningProjectId, setRunningProjectId] = useState<string | null>(null);
+  const workspaceRef = useRef(workspace);
+  const requestRef = useRef<AbortController | null>(null);
+  const flushRef = useRef<(() => void) | null>(null);
+  const aiInputRef = useRef<HTMLTextAreaElement>(null);
 
-  const activeProject = workspace.projects.find((project) => project.id === workspace.currentProjectId) || null;
+  const selectedProject = workspace.projects.find((project) => project.id === workspace.currentProjectId) || null;
+  const activeProject = selectedProject?.spec ? { ...selectedProject, spec: selectedProject.spec } : null;
 
-  const persist = useCallback((next: Workspace) => {
-    const updated = { ...next, updatedAt: now() };
+  const persist = useCallback((next: Workspace | ((current: Workspace) => Workspace)) => {
+    const updated = { ...(typeof next === "function" ? next(workspaceRef.current) : next), updatedAt: now() };
+    workspaceRef.current = updated;
     setWorkspace(updated);
+    if (corruptRaw) {
+      setSaveMessage("原始损坏数据已保留，请备份并重置后再保存。");
+      return;
+    }
     const result = saveWorkspace(updated);
     if (result.ok) {
       setStorageIssue(null);
@@ -121,8 +149,26 @@ function App() {
       setSavedAt(updated.updatedAt);
     } else {
       setSaveMessage(result.message);
+      setStorageIssue(result.message);
     }
-  }, []);
+  }, [corruptRaw]);
+
+  useEffect(() => {
+    if (initial.workspace.projects.length > 0 && !initial.issue) persist((current) => current);
+  }, [initial, persist]);
+
+  useEffect(() => {
+    const saveOnExit = () => {
+      flushRef.current?.();
+      if (!corruptRaw) saveWorkspace(workspaceRef.current);
+    };
+    window.addEventListener("pagehide", saveOnExit);
+    return () => {
+      window.removeEventListener("pagehide", saveOnExit);
+      flushRef.current?.();
+      requestRef.current?.abort();
+    };
+  }, [corruptRaw]);
 
   const setActiveProject = useCallback((projectId: string) => {
     const next = { ...workspace, currentProjectId: projectId, updatedAt: now() };
@@ -131,12 +177,15 @@ function App() {
     setQuery("");
     setFilterValue("");
     setFilterField("");
+    setEditor(null);
+    setIterationPrompt("");
+    setGenerateError(null);
   }, [persist, workspace]);
 
-  const handleGenerate = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  const requestGeneration = async (userPrompt: string, target?: Project) => {
+    if (requestRef.current) return;
     setGenerateError(null);
-    const trimmedPrompt = prompt.trim();
+    const trimmedPrompt = userPrompt.trim();
     if (trimmedPrompt.length < 8) {
       setGenerateError("请再多描述一点，至少输入 8 个字。");
       return;
@@ -145,56 +194,194 @@ function App() {
       setGenerateError("请先完成下方的人机验证。");
       return;
     }
+    if (corruptRaw) {
+      setGenerateError("请先下载损坏数据的备份并重置本地工作区，再生成应用。");
+      return;
+    }
+    if (!target && workspaceRef.current.projects.length >= 30) {
+      setGenerateError("最多保存 30 个应用，请先删除不再使用的应用。");
+      return;
+    }
+    if (target && target.generations.length >= MAX_GENERATIONS) {
+      setGenerateError("当前应用已保存 100 次处理记录，请新建应用继续使用。");
+      return;
+    }
 
+    const stamp = now();
+    const projectId = target?.id ?? newId();
+    let generation: Generation = {
+      id: newId(), mode: target?.spec ? "modify" : "create",
+      prompt: trimmedPrompt, status: "running", content: "", corrections: [], retries: [], startedAt: stamp,
+      steps: [{ stage: "queued", message: "已提交需求，等待生成服务校验。", at: stamp }],
+    };
+    const controller = new AbortController();
+    requestRef.current = controller;
+    setRunningProjectId(projectId);
     setIsGenerating(true);
-    try {
-      const response = await fetch("/api/generate", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ mode: "create", prompt: trimmedPrompt, turnstileToken }),
-      });
-      const payload = await response.json() as { appSpec?: unknown } & ApiFailure;
-      if (!response.ok) {
-        const code = payload.error?.code || "";
-        throw new UserFacingError(ERROR_TEXT[code] || payload.error?.message || "生成失败，请重试。");
+    setShowGenerator(false);
+    setEditor(null);
+    clearFilters();
+    persist((current) => ({
+      ...current,
+      currentProjectId: projectId,
+      projects: target
+        ? current.projects.map((project) => project.id === projectId ? {
+          ...project, updatedAt: stamp, generations: [...project.generations, generation],
+        } : project)
+        : [{
+          id: projectId, spec: null, originalPrompt: trimmedPrompt, records: [],
+          createdAt: stamp, updatedAt: stamp, generations: [generation],
+        }, ...current.projects],
+    }));
+    setPrompt("");
+    setIterationPrompt("");
+    let dirty = false;
+    const flush = () => {
+      if (!dirty) return;
+      dirty = false;
+      const snapshot = generation;
+      persist((current) => ({
+        ...current,
+        projects: current.projects.map((project) => project.id === projectId ? {
+          ...project,
+          updatedAt: now(),
+          generations: project.generations.map((item) => item.id === snapshot.id ? snapshot : item),
+        } : project),
+      }));
+    };
+    let pageExited = false;
+    flushRef.current = () => {
+      pageExited = true;
+      if (generation.status === "running") {
+        generation = {
+          ...generation,
+          status: "interrupted",
+          finishedAt: now(),
+          error: "页面已关闭或刷新，本次处理已中断。可以继续输入需求重试。",
+          steps: [...generation.steps, { stage: "interrupted", message: "页面已关闭或刷新，保留已收到的处理记录。", at: now() }],
+        };
+        dirty = true;
       }
-      const result = AppSpecSchema.safeParse(payload.appSpec);
-      if (!result.success) throw new UserFacingError("收到的应用结构无法显示，请重试。");
-
-      const stamp = now();
-      const project: Project = {
-        id: newId(),
-        spec: result.data,
-        originalPrompt: trimmedPrompt,
-        records: [],
-        createdAt: stamp,
-        updatedAt: stamp,
-      };
-      const next: Workspace = {
-        ...workspace,
-        currentProjectId: project.id,
-        projects: [project, ...workspace.projects].slice(0, 30),
-        updatedAt: stamp,
-      };
-      persist(next);
-      setShowGenerator(false);
-      setPrompt("");
-      setQuery("");
-      setFilterValue("");
-      setFilterField("");
+      flush();
+      controller.abort();
+    };
+    const flushTimer = setInterval(flush, 200);
+    let clientTimedOut = false;
+    const timeout = setTimeout(() => { clientTimedOut = true; controller.abort(); }, 110_000);
+    try {
+      await generateStream(target?.spec ? {
+        mode: "modify", prompt: trimmedPrompt, turnstileToken, currentSpec: target.spec,
+      } : { mode: "create", prompt: trimmedPrompt, turnstileToken }, (event) => {
+        if (event.type === "started") generation = { ...generation, requestId: event.requestId };
+        if (event.type === "progress") generation = {
+          ...generation, steps: [...generation.steps, { stage: event.stage, message: event.message, at: now() }],
+        };
+        if (event.type === "delta") {
+          if (generation.content.length + event.text.length > MAX_MODEL_TEXT) throw new GenerationError("模型正文过长，未应用结果。");
+          generation = { ...generation, content: generation.content + event.text };
+        }
+        if (event.type === "retry") {
+          generation = { ...generation, retries: [...generation.retries, event.text] };
+        }
+        if (event.type === "result") {
+          if (target?.spec && !keepsFieldTypes(target.spec, event.appSpec)) throw new GenerationError("更新改变了已有字段类型，未应用修改。");
+          generation = {
+            ...generation, status: "succeeded", summary: event.summary, appSpec: event.appSpec,
+            finishedAt: now(),
+            steps: [...generation.steps, { stage: "completed", message: "应用结构校验通过，已应用到工作台并保留原有记录。", at: now() }],
+          };
+          const snapshot = generation;
+          persist((current) => ({
+            ...current,
+            projects: current.projects.map((project) => project.id === projectId ? {
+              ...project,
+              spec: event.appSpec,
+              originalPrompt: generation.mode === "create" ? trimmedPrompt : project.originalPrompt,
+              records: project.records.map((record) => ({
+                ...record,
+                values: {
+                  ...Object.fromEntries(event.appSpec.fields.map((field) => [field.id, valueForField(field)])),
+                  ...record.values,
+                },
+              })),
+              updatedAt: now(),
+              generations: project.generations.map((item) => item.id === snapshot.id ? snapshot : item),
+            } : project),
+          }));
+          if (workspaceRef.current.currentProjectId === projectId) {
+            clearFilters();
+            setEditor(null);
+          }
+          dirty = false;
+          return;
+        }
+        dirty = true;
+        if (event.type !== "delta") flush();
+      }, controller.signal);
     } catch (error) {
-      setGenerateError(error instanceof UserFacingError ? error.message : "网络连接异常，请检查网络后重试。");
+      const interrupted = !clientTimedOut && (controller.signal.aborted || (error instanceof GenerationError && error.code === "STREAM_INTERRUPTED"));
+      const message = clientTimedOut ? "处理连接超时，已保留收到的内容，请重试。"
+        : pageExited ? "页面已关闭或刷新，本次处理已中断。可以继续输入需求重试。"
+        : interrupted ? "处理已停止或连接中断，原有应用保持可用。可以继续输入需求重试。"
+        : error instanceof GenerationError ? (error.message || ERROR_TEXT[error.code] || "生成失败，请重试。")
+        : "处理流中断或格式异常，已保留收到的内容，请重试。";
+      generation = {
+        ...generation, status: interrupted ? "interrupted" : "failed", error: message,
+        finishedAt: now(),
+        steps: pageExited ? generation.steps : [...generation.steps, { stage: interrupted ? "interrupted" : "failed", message, at: now() }],
+      };
+      dirty = true;
+      flush();
+      if (workspaceRef.current.currentProjectId === projectId) setIterationPrompt(trimmedPrompt);
     } finally {
+      flush();
+      clearInterval(flushTimer);
+      clearTimeout(timeout);
+      flushRef.current = null;
+      requestRef.current = null;
       setIsGenerating(false);
+      setRunningProjectId(null);
       setTurnstileToken(null);
       setTurnstileEpoch((value) => value + 1);
     }
+  };
+
+  const handleGenerate = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    void requestGeneration(prompt);
+  };
+
+  const handleIterate = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (selectedProject) void requestGeneration(iterationPrompt, selectedProject);
   };
 
   const startNewApp = () => {
     setPrompt("");
     setGenerateError(null);
     setShowGenerator(true);
+    setEditor(null);
+  };
+
+  const deleteProject = (project: Project) => {
+    if (isGenerating) return;
+    if (!window.confirm(`删除应用“${project.spec?.title || project.originalPrompt.slice(0, 24)}”？该应用及其 ${project.records.length} 条记录和 AI 处理记录将一并删除，此操作无法撤销。`)) return;
+
+    const projects = workspace.projects.filter((item) => item.id !== project.id);
+    const deletingCurrentProject = workspace.currentProjectId === project.id;
+    persist({
+      ...workspace,
+      projects,
+      currentProjectId: deletingCurrentProject ? projects[0]?.id ?? null : workspace.currentProjectId,
+    });
+    if (deletingCurrentProject) {
+      setQuery("");
+      setFilterField("");
+      setFilterValue("");
+      setEditor(null);
+      setFormError(null);
+    }
+    if (projects.length === 0) startNewApp();
   };
 
   const updateRecord = (recordId: string, values: Record<string, unknown>) => {
@@ -333,7 +520,9 @@ function App() {
       window.localStorage.removeItem(STORAGE_KEY);
       setStorageIssue(null);
       setCorruptRaw(null);
-      setWorkspace(emptyWorkspace());
+      const empty = emptyWorkspace();
+      workspaceRef.current = empty;
+      setWorkspace(empty);
       setShowGenerator(true);
       setSaveMessage("工作区已重置");
     } catch {
@@ -370,6 +559,55 @@ function App() {
     setFilterField("");
   };
 
+  const generatorForm = (
+    <section className="prompt-card">
+      <div className="prompt-card-top">
+        <div>
+          <div className="card-kicker">描述你的应用</div>
+          <h2>你想管理什么？</h2>
+        </div>
+        <Sparkles size={18} className="prompt-card-sparkle" />
+      </div>
+
+      <form onSubmit={handleGenerate}>
+        <label className="sr-only" htmlFor="app-prompt">应用需求</label>
+        <textarea
+          id="app-prompt"
+          value={prompt}
+          onChange={(event) => setPrompt(event.target.value.slice(0, 1600))}
+          placeholder="例如：做一个项目任务看板，记录名称、截止日期、优先级和完成情况……"
+          maxLength={1600}
+          rows={5}
+        />
+        <div className="prompt-meta">
+          <span>描述得越具体，生成结果越贴合</span>
+          <span>{prompt.length}/1600</span>
+        </div>
+
+        <div className="examples">
+          <span className="examples-label">试试这些</span>
+          {EXAMPLES.map((example, index) => (
+            <button className="example-chip" type="button" key={example} onClick={() => { setPrompt(example); setGenerateError(null); }}>
+              <span>0{index + 1}</span>{example}
+            </button>
+          ))}
+        </div>
+
+        <div className="form-footer">
+          <TurnstileWidget key={turnstileEpoch} onToken={setTurnstileToken} />
+          <button className="generate-button" type="submit" disabled={isGenerating || !turnstileToken || prompt.trim().length < 8}>
+            {isGenerating ? <span className="spinner" /> : <Sparkles size={16} />}
+            {isGenerating ? "正在生成" : "生成应用"}
+            {!isGenerating && <ArrowRight size={15} />}
+          </button>
+        </div>
+
+        {generateError && <div className="inline-error" role="alert">{generateError}</div>}
+        <p className="privacy-line"><ShieldCheck size={13} />只生成经过校验的数据结构，不执行模型生成的代码。</p>
+      </form>
+    </section>
+  );
+
   return (
     <div className="app-frame">
       <header className="topbar">
@@ -379,9 +617,6 @@ function App() {
         </button>
         <div className="topbar-right">
           <span className="local-chip"><span className="status-dot" />无需登录</span>
-          <a className="github-link" href="https://github.com/chtic123/atoms-mini" target="_blank" rel="noreferrer">
-            源码 <ArrowRight size={14} />
-          </a>
         </div>
       </header>
 
@@ -394,7 +629,7 @@ function App() {
         </div>
       )}
 
-      {showGenerator || !activeProject ? (
+      {workspace.projects.length === 0 ? (
         <main className="generator-page">
           <div className="hero-copy">
             <div className="eyebrow"><span className="eyebrow-line" />从一句话开始</div>
@@ -407,67 +642,7 @@ function App() {
             </div>
           </div>
 
-          <section className="prompt-card">
-            <div className="prompt-card-top">
-              <div>
-                <div className="card-kicker">描述你的应用</div>
-                <h2>你想管理什么？</h2>
-              </div>
-              <span className="prompt-index">01 <span>/ 03</span></span>
-            </div>
-
-            <form onSubmit={handleGenerate}>
-              <label className="sr-only" htmlFor="app-prompt">应用需求</label>
-              <textarea
-                id="app-prompt"
-                value={prompt}
-                onChange={(event) => setPrompt(event.target.value.slice(0, 1600))}
-                placeholder="例如：做一个项目任务看板，记录名称、截止日期、优先级和完成情况……"
-                maxLength={1600}
-                rows={5}
-              />
-              <div className="prompt-meta">
-                <span>描述得越具体，生成结果越贴合</span>
-                <span>{prompt.length}/1600</span>
-              </div>
-
-              <div className="examples">
-                <span className="examples-label">试试这些</span>
-                {EXAMPLES.map((example, index) => (
-                  <button className="example-chip" type="button" key={example} onClick={() => { setPrompt(example); setGenerateError(null); }}>
-                    <span>0{index + 1}</span>{example}
-                  </button>
-                ))}
-              </div>
-
-              <div className="form-footer">
-                <TurnstileWidget key={turnstileEpoch} onToken={setTurnstileToken} />
-                <button className="generate-button" type="submit" disabled={isGenerating || !turnstileToken || prompt.trim().length < 8}>
-                  {isGenerating ? <span className="spinner" /> : <Sparkles size={16} />}
-                  {isGenerating ? "正在生成" : "生成应用"}
-                  {!isGenerating && <ArrowRight size={15} />}
-                </button>
-              </div>
-
-              {generateError && <div className="inline-error" role="alert">{generateError}</div>}
-              <p className="privacy-line"><ShieldCheck size={13} />只生成经过校验的数据结构，不执行模型生成的代码。</p>
-            </form>
-          </section>
-
-          {workspace.projects.length > 0 && (
-            <section className="recent-projects">
-              <div className="section-mini-title"><span>继续使用</span><span>本设备保存了 {workspace.projects.length} 个应用</span></div>
-              <div className="recent-list">
-                {workspace.projects.slice(0, 3).map((project) => (
-                  <button key={project.id} onClick={() => setActiveProject(project.id)}>
-                    <span className="project-icon"><LayoutGrid size={16} /></span>
-                    <span><strong>{project.spec.title}</strong><small>{project.records.length} 条记录</small></span>
-                    <ArrowRight size={15} />
-                  </button>
-                ))}
-              </div>
-            </section>
-          )}
+          {generatorForm}
 
           <div className="hero-aside">
             <div className="aside-orbit orbit-one" />
@@ -485,7 +660,6 @@ function App() {
             <p className="aside-caption">从列表与数据管理开始。<br />轻巧、具体、马上可用。</p>
           </div>
 
-          <footer className="page-footer"><span>Atoms Mini</span><span>轻量列表应用生成器</span><a href="https://github.com/chtic123/atoms-mini" target="_blank" rel="noreferrer">开源项目 <ArrowUpRightIcon /></a></footer>
         </main>
       ) : (
         <main className="workspace-page">
@@ -496,11 +670,25 @@ function App() {
             <div className="sidebar-label">最近使用</div>
             <div className="project-nav">
               {workspace.projects.map((project) => (
-                <button className={project.id === activeProject.id ? "project-nav-item active" : "project-nav-item"} key={project.id} onClick={() => setActiveProject(project.id)}>
-                  <span className="project-nav-icon"><LayoutGrid size={15} /></span>
-                  <span className="project-nav-text"><strong>{project.spec.title}</strong><small>{project.records.length} 条记录</small></span>
-                  {project.id === activeProject.id && <span className="nav-current" />}
-                </button>
+                <div className={!showGenerator && project.id === activeProject?.id ? "project-nav-item active" : "project-nav-item"} key={project.id}>
+                  <button className="project-nav-open" onClick={() => setActiveProject(project.id)}>
+                    <span className="project-nav-icon"><LayoutGrid size={15} /></span>
+                    <span className="project-nav-text">
+                      <strong>{project.spec?.title || project.originalPrompt.slice(0, 24)}</strong>
+                      <small>{project.spec ? `${project.records.length} 条记录` : project.generations.at(-1)?.status === "running" ? "生成中…" : "待完成应用"}</small>
+                    </span>
+                    {!showGenerator && project.id === activeProject?.id && <span className="nav-current" />}
+                  </button>
+                  <button
+                    className="project-nav-delete"
+                    onClick={() => deleteProject(project)}
+                    aria-label={`删除应用“${project.spec?.title || project.originalPrompt.slice(0, 24)}”`}
+                    title={isGenerating ? "请等待应用生成完成后再删除" : "删除应用"}
+                    disabled={isGenerating}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
               ))}
             </div>
             <div className="sidebar-bottom">
@@ -512,6 +700,31 @@ function App() {
             </div>
           </aside>
 
+          {showGenerator ? (
+            <section className="workspace-content workspace-generator">
+              <div className="workspace-breadcrumb">
+                <button onClick={() => setShowGenerator(false)}>应用工作台</button><span>/</span><strong>新建应用</strong>
+              </div>
+              <div className="workspace-title-row">
+                <div>
+                  <div className="workspace-kicker"><Sparkles size={12} />从一句话开始</div>
+                  <h1>新建应用</h1>
+                  <p>描述你想整理什么，生成后就可以开始添加记录。</p>
+                </div>
+              </div>
+              {generatorForm}
+            </section>
+          ) : !activeProject ? (
+            <section className="workspace-content workspace-pending">
+              <div className="workspace-breadcrumb"><span>应用工作台</span><span>/</span><strong>生成应用</strong></div>
+              <div className="pending-application">
+                <span className="pending-icon">{isGenerating && runningProjectId === selectedProject?.id ? <span className="spinner" /> : <Sparkles size={26} />}</span>
+                <h1>{isGenerating && runningProjectId === selectedProject?.id ? "正在搭建你的应用" : "应用尚未生成完成"}</h1>
+                <p>{isGenerating && runningProjectId === selectedProject?.id ? "处理进度会实时显示在右侧。应用结构校验通过后，这里会自动展示可用的应用。" : "已保留你的需求和处理记录，可以在右侧补充需求或重新生成。"}</p>
+                {selectedProject && <blockquote>{selectedProject.originalPrompt}</blockquote>}
+              </div>
+            </section>
+          ) : (
           <section className="workspace-content">
             <div className="workspace-breadcrumb">
               <button onClick={startNewApp}>应用工作台</button><span>/</span><strong>{activeProject.spec.title}</strong>
@@ -522,8 +735,8 @@ function App() {
                 <h1>{activeProject.spec.title}</h1>
                 <p>{activeProject.spec.description || "轻松整理你的日常事项。"}</p>
               </div>
-              <button className="outline-button" onClick={() => { setPrompt(activeProject.originalPrompt); setShowGenerator(true); }}>
-                <Sparkles size={15} />重新生成结构
+              <button className="outline-button" onClick={() => aiInputRef.current?.focus()}>
+                <Sparkles size={15} />迭代应用
               </button>
             </div>
 
@@ -657,9 +870,24 @@ function App() {
               <span className="prompt-dot" />
               <span>根据你的描述生成</span>
               <p>{activeProject.originalPrompt}</p>
-              <button onClick={() => { setPrompt(activeProject.originalPrompt); setShowGenerator(true); }}><Pencil size={13} />修改需求</button>
+              <button onClick={() => aiInputRef.current?.focus()}><Pencil size={13} />继续迭代</button>
             </div>
           </section>
+          )}
+          <AIActivityPanel
+            project={showGenerator ? null : selectedProject}
+            value={iterationPrompt}
+            onChange={setIterationPrompt}
+            onSubmit={handleIterate}
+            onCancel={() => requestRef.current?.abort()}
+            onToken={setTurnstileToken}
+            token={turnstileToken}
+            turnstileEpoch={turnstileEpoch}
+            busy={isGenerating}
+            generating={isGenerating && runningProjectId === selectedProject?.id}
+            inputRef={aiInputRef}
+            error={generateError}
+          />
         </main>
       )}
 
@@ -741,10 +969,6 @@ function FieldInput({ field, value, onChange }: { field: AppField; value: unknow
       />
     </label>
   );
-}
-
-function ArrowUpRightIcon() {
-  return <ArrowRight size={13} />;
 }
 
 export default App;

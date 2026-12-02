@@ -57,10 +57,21 @@ export type AppSpec = z.infer<typeof AppSpecSchema>;
 export type AppField = z.infer<typeof FieldSchema>;
 export type FieldType = z.infer<typeof FieldTypeSchema>;
 
-export const GenerateRequestSchema = z.object({
-  mode: z.literal("create"),
+const requestFields = {
   prompt: z.string().trim().min(8).max(1600),
   turnstileToken: z.string().min(1).max(2048),
-}).strict();
+};
+
+export const GenerateRequestSchema = z.discriminatedUnion("mode", [
+  z.object({ mode: z.literal("create"), ...requestFields }).strict(),
+  z.object({ mode: z.literal("modify"), ...requestFields, currentSpec: AppSpecSchema }).strict(),
+]);
+
+export function keepsFieldTypes(current: AppSpec, next: AppSpec): boolean {
+  return next.fields.every((field) => {
+    const previous = current.fields.find((item) => item.id === field.id);
+    return !previous || previous.type === field.type;
+  });
+}
 
 export type GenerateRequest = z.infer<typeof GenerateRequestSchema>;

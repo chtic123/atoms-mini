@@ -1,7 +1,14 @@
-export type ProviderInput = { prompt: string; signal: AbortSignal };
+import type { AppSpec } from "../../shared/app-spec";
+
+export type ProviderInput = {
+  prompt: string;
+  currentSpec?: AppSpec;
+  signal: AbortSignal;
+};
 
 export interface ModelProvider {
-  generateAppSpec(input: ProviderInput): Promise<unknown>;
+  streamAppSpec(input: ProviderInput): AsyncIterable<string>;
+  regenerateAppSpec(input: ProviderInput): Promise<unknown>;
 }
 
 export interface WorkerEnv {
